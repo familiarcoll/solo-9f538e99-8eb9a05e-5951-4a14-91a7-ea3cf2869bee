@@ -91,9 +91,15 @@ class EndToEndTests(unittest.TestCase):
         snap = self.meter.snapshot()
         self.assertFalse(snap["cleared"])
         self.assertTrue(all(v > 0 for v in snap["registers"]))
-        # 只返回清零前的读数
-        self.assertEqual(len(res["readings"]), 1)
-        self.assertTrue(all(v > 0 for v in res["readings"][0]["values"]))
+        # 逐条读数：清零前一条成功，清零后一条标记 skipped（停发）
+        self.assertEqual(len(res["readings"]), 2)
+        ok_rows = [r for r in res["readings"] if r["status"] == "ok"]
+        skipped_rows = [r for r in res["readings"] if r["status"] == "skipped"]
+        self.assertEqual(len(ok_rows), 1)
+        self.assertEqual(len(skipped_rows), 1)
+        self.assertEqual(ok_rows[0]["request_index"], 1)
+        self.assertTrue(all(v > 0 for v in ok_rows[0]["values"]))
+        self.assertEqual(skipped_rows[0]["values"], [])
 
     def test_04_recover_after_no_reply_disabled(self):
         self.meter.set_no_reply(False)
@@ -134,6 +140,53 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(r.get_json()["status"], "infeasible")
         r = client.post("/api/batch/plan", json=base_payload())
         self.assertTrue(r.get_json()["feasible"])
+
+    def test_08_nested_short_read_returns_full_slice(self):
+        # 长读段 (0,10) 包住短读段 (2,2)：一帧读 0..9，短请求必须完整拿到 2 个值
+        res = self.service.run(base_payload(
+            requests=[{"start": 0, "qty": 10}, {"start": 2, "qty": 2}],
+            include_clear=False, clear_position=2, max_frames=5, max_bytes=200))
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["summary"]["frames_sent"], 1)
+        frame = res["frames"][0]
+        self.assertEqual((frame["start"], frame["qty"]), (0, 10))
+        by_req = {r["request_index"]: r for r in res["readings"]}
+        self.assertEqual(by_req[1]["values"],
+                         [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000])
+        self.assertEqual(by_req[2]["values"], [300, 400])
+        self.assertEqual(by_req[2]["status"], "ok")
+        # 帧明细中的请求覆盖关系与实际切片一致
+        self.assertEqual(frame["covers"], [0, 1])
+
+    def test_09_split_when_merged_exceeds_bytes(self):
+        # 合并 16 寄存器需要 45 字节，超 35 字节上限；拆成两帧 30 字节可发，
+        # 应在限额内选帧数最少（2 帧）而不是误报整批超限
+        res = self.service.run(base_payload(
+            requests=[{"start": 0, "qty": 1}, {"start": 15, "qty": 1}],
+            include_clear=False, clear_position=2, max_frames=2, max_bytes=35))
+        self.assertEqual(res["status"], "completed")
+        s = res["summary"]
+        self.assertEqual(s["frames_sent"], 2)
+        self.assertEqual((s["tx_bytes"], s["rx_bytes"], s["total_bytes"]),
+                         (16, 14, 30))
+        self.assertTrue(s["within_limits"])
+
+    def test_10_infeasible_reports_min_frames_or_bytes(self):
+        app = create_app()
+        client = app.test_client()
+        # 帧数不够：清零前一条、清零后一条 => 至少 3 帧
+        r = client.post("/api/batch/run", json=base_payload(
+            requests=[{"start": 0, "qty": 3}, {"start": 20, "qty": 3}],
+            clear_position=1, max_frames=2, max_bytes=1000)).get_json()
+        self.assertEqual(r["status"], "infeasible")
+        self.assertIn("最少也需要 3 个请求帧", r["plan"]["reason"])
+        # 帧数够、字节不够：提示帧数上限内最少收发字节
+        r = client.post("/api/batch/run", json=base_payload(
+            requests=[{"start": 0, "qty": 1}, {"start": 15, "qty": 1}],
+            include_clear=False, max_frames=2, max_bytes=29)).get_json()
+        self.assertEqual(r["status"], "infeasible")
+        self.assertIn("最少需收发 30 字节", r["plan"]["reason"])
+        self.assertEqual(r["plan"]["best_effort"]["request_frame_count"], 2)
 
 
 if __name__ == "__main__":

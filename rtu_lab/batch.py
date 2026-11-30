@@ -45,19 +45,27 @@ class BatchService:
         tx_total = rx_total = 0
         seq = 0
         clear_unconfirmed = False
+        failed = False
         stopped_early = False
 
         for step in plan["frames"]:
             seq += 1
-            if clear_unconfirmed:
-                # 清零未确认：后续读取停发
+            if clear_unconfirmed or failed:
+                # 清零未确认或已有帧失败：后续帧停发，尤其不再下发清零
                 stopped_early = True
+                detail = ("清零命令未确认，后续帧停止下发" if clear_unconfirmed
+                          else "前置帧失败，后续帧停止下发（不再清零）")
+                if step["kind"] == "read":
+                    for req_index in step["covers"]:
+                        row = rows[req_index]
+                        readings.append(self._reading_row(
+                            req_index, row, seq, "skipped", []))
                 records.append({
                     "seq": seq, "kind": step["kind"],
                     "start": step.get("start"), "qty": step.get("qty"),
                     "covers": step.get("covers", []),
                     "status": "skipped",
-                    "detail": "清零命令未确认，后续读取停止下发",
+                    "detail": detail,
                     "tx_hex": "", "rx_hex": "",
                     "tx_bytes": 0, "rx_bytes": 0, "values": None,
                 })
@@ -66,20 +74,33 @@ class BatchService:
             if step["kind"] == "clear":
                 rec, unconfirmed = self._do_clear(seq, step)
                 clear_unconfirmed = unconfirmed
+                if rec["status"] != "ok":
+                    failed = True
             else:
                 rec = self._do_read(seq, step)
+                if rec["status"] != "ok":
+                    failed = True
                 for req_index in step["covers"]:
                     row = rows[req_index]
-                    offset = int(row["start"]) - step["start"]
+                    start, qty = int(row["start"]), int(row["qty"])
+                    offset = start - step["start"]
                     values = rec["values"] or []
-                    readings.append({
-                        "request_index": req_index + 1,
-                        "start": int(row["start"]),
-                        "qty": int(row["qty"]),
-                        "frame_seq": seq,
-                        "values": list(values[offset:offset + int(row["qty"])]),
-                        "status": rec["status"],
-                    })
+                    slice_values = list(values[offset:offset + qty])
+                    status = rec["status"]
+                    # 防御校验：帧必须完整覆盖请求，切片长度必须等于请求数量，
+                    # 否则绝不能显示成功（旧版短读段嵌在长读段时会被静默截断）
+                    covered = (step["start"] <= start
+                               and start + qty <= step["start"] + step["qty"])
+                    if status == "ok" and (not covered or len(slice_values) != qty):
+                        status = "mismatch"
+                        rec["status"] = "mismatch"
+                        rec["detail"] = (
+                            f"实收 {len(values)} 个寄存器，请求 {start}×{qty} "
+                            f"无法从帧 [{step['start']}..{step['start'] + step['qty'] - 1}] "
+                            f"完整切出")
+                        failed = True
+                    readings.append(self._reading_row(
+                        req_index, row, seq, status, slice_values))
             records.append(rec)
             tx_total += rec["tx_bytes"]
             rx_total += rec["rx_bytes"]
@@ -97,13 +118,19 @@ class BatchService:
             "max_bytes": max_bytes,
             "clear_unconfirmed": clear_unconfirmed,
             "stopped_early": stopped_early,
+            "failed": failed,
             "meter_cleared": meter_snapshot["cleared"],
             "within_limits": (
                 tx_total + rx_total <= max_bytes
                 and sum(1 for r in records if r["tx_bytes"] > 0) <= max_frames
             ),
         }
-        status = "clear_unconfirmed" if clear_unconfirmed else "completed"
+        if clear_unconfirmed:
+            status = "clear_unconfirmed"
+        elif failed:
+            status = "failed"
+        else:
+            status = "completed"
         return {
             "status": status,
             "plan": plan,
@@ -111,6 +138,18 @@ class BatchService:
             "readings": readings,
             "summary": summary,
             "meter": meter_snapshot,
+        }
+
+    @staticmethod
+    def _reading_row(req_index: int, row: dict, seq: int, status: str,
+                     values: list[int]) -> dict:
+        return {
+            "request_index": req_index + 1,
+            "start": int(row["start"]),
+            "qty": int(row["qty"]),
+            "frame_seq": seq,
+            "values": values,
+            "status": status,
         }
 
     # ------------------------------------------------------------------

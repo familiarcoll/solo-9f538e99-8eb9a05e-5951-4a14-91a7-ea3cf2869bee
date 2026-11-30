@@ -48,7 +48,8 @@
   .reg .v { display: block; font-size: 12px; }
   .reg.zero .v { color: var(--muted); }
   .reg.nonzero .v { color: var(--ok); }
-  .status-ok { color: var(--ok); } .status-timeout, .status-exception, .status-bad_frame { color: var(--bad); }
+  .status-ok { color: var(--ok); } .status-timeout, .status-exception, .status-bad_frame,
+  .status-mismatch, .status-failed { color: var(--bad); }
   .status-skipped { color: var(--warn); }
   .mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px;
           word-break: break-all; }
@@ -105,6 +106,7 @@
         <input type="number" id="clearPosition" min="0" max="12" value="2" class="sm">
       </label>
       <label><input type="checkbox" id="includeClear" checked> 本批包含清零命令（FC06 写寄存器 64）</label>
+      <p class="note">同侧请求可合并为一帧，但每条原请求必须被完整覆盖；单帧最多读 16 个寄存器。</p>
     </div>
 
     <div class="panel">
@@ -181,9 +183,9 @@ $("reqBody").addEventListener("click", (e) => {
 $("btnAdd").onclick = () => addReq();
 $("btnExample").onclick = () => {
   $("reqBody").innerHTML = "";
-  [[0, 4], [2, 3], [10, 5], [20, 8], [40, 16]].forEach(([s, q]) => addReq(s, q));
+  [[0, 16], [3, 2], [7, 3], [20, 8], [40, 16]].forEach(([s, q]) => addReq(s, q));
   renumber();
-  $("clearPosition").value = 2;
+  $("clearPosition").value = 3;
 };
 addReq(0, 4); addReq(2, 3); addReq(10, 5); renumber();
 
@@ -251,6 +253,7 @@ async function refreshMeter() {
 }
 
 function renderPlanNote(plan) {
+  if (!plan) { $("planNote").textContent = ""; return; }
   if (!plan.feasible) {
     const b = plan.best_effort || {};
     $("planNote").innerHTML = `无解：${esc(plan.reason)}` +
@@ -288,10 +291,13 @@ $("btnRun").onclick = async () => {
     if (res.status === "infeasible") {
       showAlert("bad", "整批不发：" + esc(res.plan.reason));
       renderPlanNote(res.plan);
+      renderInfeasible(res.plan);
       return;
     }
     if (res.status === "clear_unconfirmed") {
       showAlert("warn", "清零未确认：FC06 无回执，表内读数保留，后续读取已停发并标记。");
+    } else if (res.status === "failed") {
+      showAlert("bad", "批次未完成：有帧失败，后续帧已停发（未确认的帧不会显示成功）。");
     } else {
       showAlert("good", "整批完成：所有帧在限额内实发并收到应答。");
     }
@@ -310,19 +316,21 @@ function renderResult(res) {
   $("sRx").textContent = s.rx_bytes;
   $("sTotal").textContent = `${s.total_bytes}/${s.max_bytes}`;
 
+  const stMap = { ok: "成功", timeout: "超时无回执", exception: "异常应答",
+                  bad_frame: "坏帧", mismatch: "切片不完整", skipped: "停发跳过" };
   $("readingBody").innerHTML = res.readings.length
     ? res.readings.map((r) => `<tr>
         <td>${r.request_index}</td><td>${r.start}</td><td>${r.qty}</td>
         <td>帧${r.frame_seq}</td>
-        <td class="status-${r.status}">${r.status === "ok" ? "成功" : esc(r.status)}</td>
+        <td class="status-${r.status}">${stMap[r.status] || esc(r.status)}</td>
         <td class="mono">[${(r.values || []).join(", ")}]</td></tr>`).join("")
-    : `<tr><td colspan="6" class="note">无实收读数（清零未确认后停发）</td></tr>`;
+    : `<tr><td colspan="6" class="note">无实收读数</td></tr>`;
 
   $("frameBody").innerHTML = res.frames.map((f) => {
     const addr = f.kind === "clear" ? `寄存器64=0` : `${f.start} × ${f.qty}`;
     const cover = f.covers.length ? `（请求${f.covers.map((c) => c + 1).join(",")}）` : "";
     const st = { ok: "成功", timeout: "超时无回执", exception: "异常应答",
-                 bad_frame: "坏帧", skipped: "停发跳过" }[f.status] || f.status;
+                 bad_frame: "坏帧", mismatch: "切片不完整", skipped: "停发跳过" }[f.status] || f.status;
     return `<tr>
       <td>${f.seq}</td>
       <td>${f.kind === "clear" ? "FC06 清零" : "FC03 读"}</td>
@@ -332,6 +340,18 @@ function renderResult(res) {
       <td class="mono">${esc(f.rx_hex || "—")}</td>
       <td>${f.tx_bytes}/${f.rx_bytes}</td></tr>`;
   }).join("");
+}
+
+function renderInfeasible(plan) {
+  // 无解时清空上一次执行留下的明细，避免误读为本次结果
+  $("sFrames").textContent = "—";
+  $("sTx").textContent = "—";
+  $("sRx").textContent = "—";
+  const b = plan.best_effort || {};
+  $("sTotal").textContent = b.total_bytes !== undefined
+    ? `0/${plan.max_bytes || "—"}` : "—";
+  $("readingBody").innerHTML = `<tr><td colspan="6" class="note">整批未发，表内读数与收发计数均未变化</td></tr>`;
+  $("frameBody").innerHTML = `<tr><td colspan="7" class="note">整批未发，无帧明细</td></tr>`;
 }
 refreshMeter();
 </script>
